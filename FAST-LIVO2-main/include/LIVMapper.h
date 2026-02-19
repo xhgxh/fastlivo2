@@ -43,6 +43,7 @@ public:
   void imu_prop_callback(const ros::TimerEvent &e);
   void transformLidar(const Eigen::Matrix3d rot, const Eigen::Vector3d t, const PointCloudXYZI::Ptr &input_cloud, PointCloudXYZI::Ptr &trans_cloud);
   void pointBodyToWorld(const PointType &pi, PointType &po);
+  void removeDynamicPoints(PointCloudXYZI::Ptr &cloud_body, PointCloudXYZI::Ptr &cloud_world);
  
   void RGBpointBodyToWorld(PointType const *const pi, PointType *const po);
   void standard_pcl_cbk(const sensor_msgs::PointCloud2::ConstPtr &msg);
@@ -173,6 +174,21 @@ public:
   ros::Publisher pubLaserCloudDyn;
   ros::Publisher pubLaserCloudDynRmed;
   ros::Publisher pubLaserCloudDynDbg;
+
+  struct DynamicVoxelState
+  {
+    int observations = 0;
+    int static_score = 0;
+    int last_seen_frame = 0;
+  };
+
+  bool dynamic_remove_en = false;
+  double dynamic_voxel_size = 0.4;
+  int dynamic_min_observations = 3;
+  int dynamic_static_score_thre = 2;
+  int dynamic_max_idle_frames = 50;
+  int dynamic_frame_id = 0;
+  std::unordered_map<VOXEL_LOCATION, DynamicVoxelState> dynamic_voxel_history;
   image_transport::Publisher pubImage;
   ros::Publisher mavros_pose_publisher;
   ros::Timer imu_prop_timer;
