@@ -61,6 +61,13 @@ local_map:
   half_map_size: 100
   sliding_thresh: 8
 
+dynamic_remove:
+  enabled: false
+  voxel_size: 0.4
+  min_observations: 3
+  static_score_threshold: 2
+  max_idle_frames: 50
+
 uav:
   imu_rate_odom: false
   gravity_align_en: false

@@ -126,6 +126,13 @@ void LIVMapper::readParameters(ros::NodeHandle &nh)
     nh.param<bool>("publish/pub_effect_point_en", pub_effect_point_en, false); // 是否发布有效点
     nh.param<bool>("publish/dense_map_en", dense_map_en, false);         // 是否启用密集地图
 
+    // 读取动态点去除参数
+    nh.param<bool>("dynamic_remove/enabled", dynamic_remove_en, false);
+    nh.param<double>("dynamic_remove/voxel_size", dynamic_voxel_size, 0.4);
+    nh.param<int>("dynamic_remove/min_observations", dynamic_min_observations, 3);
+    nh.param<int>("dynamic_remove/static_score_threshold", dynamic_static_score_thre, 2);
+    nh.param<int>("dynamic_remove/max_idle_frames", dynamic_max_idle_frames, 50);
+
     // 计算盲区距离的平方
     p_pre->blind_sqr = p_pre->blind * p_pre->blind;
 }
@@ -430,6 +437,8 @@ void LIVMapper::handleLIO()
     feats_down_size = feats_down_body->points.size();        // 记录降采样点云大小
     voxelmap_manager->feats_down_body_ = feats_down_body;    // 设置机体坐标系点云
     transformLidar(_state.rot_end, _state.pos_end, feats_down_body, feats_down_world); // 转换为世界坐标系
+    removeDynamicPoints(feats_down_body, feats_down_world);  // 动态点去除
+    feats_down_size = feats_down_body->points.size();
     voxelmap_manager->feats_down_world_ = feats_down_world;  // 设置世界坐标系点云
     voxelmap_manager->feats_down_size_ = feats_down_size;    // 设置点云大小
     
@@ -779,6 +788,88 @@ void LIVMapper::pointBodyToWorld(const PointType &pi, PointType &po)
     po.y = p_global(1);
     po.z = p_global(2);
     po.intensity = pi.intensity;
+}
+
+// 基于体素历史的动态点去除
+void LIVMapper::removeDynamicPoints(PointCloudXYZI::Ptr &cloud_body, PointCloudXYZI::Ptr &cloud_world)
+{
+    if (!dynamic_remove_en || !cloud_body || !cloud_world || cloud_body->size() != cloud_world->size()) return;
+
+    ++dynamic_frame_id;
+    std::unordered_map<VOXEL_LOCATION, int> frame_count;
+    frame_count.reserve(cloud_world->size());
+    for (const auto &pt_w : cloud_world->points)
+    {
+        VOXEL_LOCATION key(
+            static_cast<int64_t>(std::floor(pt_w.x / dynamic_voxel_size)),
+            static_cast<int64_t>(std::floor(pt_w.y / dynamic_voxel_size)),
+            static_cast<int64_t>(std::floor(pt_w.z / dynamic_voxel_size)));
+        frame_count[key]++;
+    }
+
+    for (const auto &kv : frame_count)
+    {
+        auto &state = dynamic_voxel_history[kv.first];
+        state.observations++;
+        state.static_score += std::min(kv.second, 3);
+        state.last_seen_frame = dynamic_frame_id;
+    }
+
+    PointCloudXYZI::Ptr filtered_body(new PointCloudXYZI());
+    PointCloudXYZI::Ptr filtered_world(new PointCloudXYZI());
+    filtered_body->reserve(cloud_body->size());
+    filtered_world->reserve(cloud_world->size());
+
+    PointCloudXYZI dyn_cloud;
+    dyn_cloud.reserve(cloud_world->size() / 4 + 1);
+
+    for (size_t i = 0; i < cloud_world->size(); ++i)
+    {
+        const auto &pt_w = cloud_world->points[i];
+        VOXEL_LOCATION key(
+            static_cast<int64_t>(std::floor(pt_w.x / dynamic_voxel_size)),
+            static_cast<int64_t>(std::floor(pt_w.y / dynamic_voxel_size)),
+            static_cast<int64_t>(std::floor(pt_w.z / dynamic_voxel_size)));
+
+        auto it = dynamic_voxel_history.find(key);
+        bool keep = true;
+        if (it != dynamic_voxel_history.end())
+        {
+            const auto &state = it->second;
+            keep = !(state.observations >= dynamic_min_observations && state.static_score < dynamic_static_score_thre);
+        }
+
+        if (keep)
+        {
+            filtered_body->points.push_back(cloud_body->points[i]);
+            filtered_world->points.push_back(pt_w);
+        }
+        else
+        {
+            dyn_cloud.points.push_back(pt_w);
+        }
+    }
+
+    if (dynamic_max_idle_frames > 0)
+    {
+        for (auto it = dynamic_voxel_history.begin(); it != dynamic_voxel_history.end(); )
+        {
+            if (dynamic_frame_id - it->second.last_seen_frame > dynamic_max_idle_frames) it = dynamic_voxel_history.erase(it);
+            else ++it;
+        }
+    }
+
+    cloud_body.swap(filtered_body);
+    cloud_world.swap(filtered_world);
+
+    if (pubLaserCloudDyn.getNumSubscribers() > 0)
+    {
+        sensor_msgs::PointCloud2 dyn_msg;
+        pcl::toROSMsg(dyn_cloud, dyn_msg);
+        dyn_msg.header.stamp = ros::Time().fromSec(LidarMeasures.last_lio_update_time);
+        dyn_msg.header.frame_id = "camera_init";
+        pubLaserCloudDyn.publish(dyn_msg);
+    }
 }
 
 // 模板函数：将点从机体坐标系转换到世界坐标系
